@@ -1,0 +1,108 @@
+name: Loki 27308 matched query series
+on:
+  push:
+    branches: [validation/loki-27308-control]
+    paths: ['.github/workflows/matched-loki.yml']
+permissions: {}
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [m3, d3]
+        seed: [2, 3, 4]
+    env:
+      SEED: ${{ matrix.seed }}
+      MODE: ${{ matrix.mode }}
+    steps:
+      - name: Prepare pinned source and local-only storage
+        run: |
+          set -euo pipefail
+          mkdir out
+          nproc; free -h; go version
+          for f in main.go run.sh loki.yaml dist.yaml collect.py verify.py hostcheck.py hosts.env.example; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/ZipZipa/loki-ha-bench/6cff1f079b8ceb37c78d6c7b99c8feb9959d794c/multi-host/$f" -o "$f"
+          done
+          sha256sum *.* > out/source.sha256
+          go build -o modebench main.go
+          echo 'NODES="127.0.0.1 127.0.0.1 127.0.0.1"' > hosts.env
+          echo S3_ENDPOINT=127.0.0.1:9000 >> hosts.env
+          grep '^LOKI_IMAGE=' hosts.env.example >> hosts.env
+          echo "S3_ACCESS_KEY=lokilocal" > s3.env
+          echo "S3_SECRET_KEY=$(openssl rand -hex 24)" >> s3.env
+          echo S3_BUCKET=lokicontrol >> s3.env
+          source s3.env
+          source hosts.env
+          python3 -m venv /tmp/moto
+          /tmp/moto/bin/pip install -q 'moto[server]==5.1.17'
+          /tmp/moto/bin/pip freeze > out/requirements.txt
+          docker pull "$LOKI_IMAGE"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('run.sh')
+          s=p.read_text()
+          s=s[:s.index('on() {')]+'on() { shift; docker "$@"; }\n\n'+s[s.index('clean_up() {'):]
+          s=s[:s.index('  for host in "${nodes[@]}"; do')]+'  docker ps -aq --filter "label=run=$run" | xargs -r docker rm -fv || true\n'+s[s.index('  docker rm -fv "$run-prom"'):]
+          s=s[:s.index('if [ "$(bucket ls')]+s[s.index('trap clean_up EXIT'):]
+          s=s.replace('  bucket rm --recursive --force "lb/$S3_BUCKET" >/dev/null 2>&1 || true','').replace('create --name "$run-$node"', 'create --hostname "$node" --name "$run-$node"').replace('for host in "${nodes[@]}"; do','for host in 127.0.0.1; do')
+          assert 'bucket rm' not in s and 'ssh://' not in s
+          p.write_text(s)
+          p=Path('loki.yaml')
+          p.write_text(p.read_text().replace('s3forcepathstyle: true','insecure: true, s3forcepathstyle: true'))
+          PY
+          bash -n run.sh
+          cp run.sh loki.yaml out/
+      - name: Matched block with fresh local storage for every case
+        run: |
+          set -euo pipefail
+          export OUT=$PWD/out GOSET=1 VERIFY=1 PRELOAD_MB=200
+          source s3.env
+          case "$SEED" in
+            2) cases="UP UH15 UR15";;
+            3) cases="UH15 UR15 UP";;
+            4) cases="UR15 UP UH15";;
+          esac
+          failed=0
+          for kind in $cases; do
+            name=$kind-$MODE-$SEED
+            echo "Starting $name"
+            /tmp/moto/bin/moto_server -H 127.0.0.1 -p 9000 >/tmp/moto.log 2>&1 &
+            pid=$!
+            curl --retry 12 --retry-connrefused --retry-delay 2 -fsS -o /dev/null http://127.0.0.1:9000/
+            kill -0 "$pid"
+            AWS_ACCESS_KEY_ID=$S3_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$S3_SECRET_KEY aws --region us-east-1 --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket lokicontrol
+            args=()
+            case "$kind" in
+              UH15) args=(-query-rate 15 -query-from 5h50m -query-to 4h50m);;
+              UR15) args=(-query-rate 15);;
+            esac
+            if ! timeout 1100 bash run.sh "$name" "$MODE" -hot 1 -hot-share 0.5 -steady-s 20 -tail-s 5 -query-delay-s 60 -streams 400 -steady-mb 0.4 -rate-mb 1.5 -backlog-mb 270 -query-dur-s 120 -retry -uneven -seed "$SEED" "${args[@]}"; then
+              echo "Failed $name"; failed=1
+            fi
+            kill "$pid"
+            wait "$pid" || true
+            sleep 20
+          done
+          python3 - <<'PY'
+          import json,glob,math
+          files=glob.glob('out/*.summary.json')
+          for f in files:
+              s=json.load(open(f))
+              raw=json.load(open(f.replace('.summary.json','.json')))
+              n=0 if s['name'].startswith('UP') else 30
+              p=sorted(x['ms'] for x in raw['pushes'] if raw['query_start']<=x['t']<raw['query_start']+120)
+              s['window']['push_p95']=p[int(.95*len(p))]
+              print("RESULT",json.dumps(s))
+              assert s['queries_ok']==n and not s['queries_failed'] and not s['state']
+              assert s['backlog_sent']==s['backlog_acked'] and not s['window']['push_fail'] and not s['verify']['missing'] and not s['discarded_samples']
+          assert len(files)==3
+          PY
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-${{ matrix.mode }}-${{ matrix.seed }}
+          path: out/
+          retention-days: 30
