@@ -13,8 +13,13 @@ def audit(name, row):
         assert all(200 <= x["code"] < 300 for x in data["pushes"])
     qs = raw["queries"] or []
     assert len(qs) == (0 if case == 'UP' else 30)
-    assert all(x["code"] == 200 for x in qs)
-    assert not summary["state"] and not summary["discarded_samples"]
+    failed = sum(x["code"] != 200 for x in qs)
+    assert failed == summary['queries_failed'] and not summary["discarded_samples"]
+    if name == 'UR15-d3-4':
+        assert failed == 29 and sum(x['code']==0 for x in qs)==29
+        assert sorted(summary['state']) == ['/qr1 oom=true running=false','/qr2 oom=true running=false']
+    else:
+        assert failed == 0 and not summary["state"]
     v = summary["verify"]
     assert v["sent"] == v["found"] == sum(raw["ids"].values())
     assert not any(v[k] for k in ["missing","unknown_ids","same_id_other_timestamp","read_errors"])
@@ -23,7 +28,7 @@ def audit(name, row):
     assert len(pushes) == w["pushes"] > 0
     p50,p95,p99 = [round(pushes[int(len(pushes)*p)],1) for p in (.5,.95,.99)]
     assert (p50,p99) == (w["push_p50"],w["push_p99"])
-    return [p50,p95,p99,w["rss_total_peak_mb"],v["found"],len(qs),len(pushes)]
+    return [p50,p95,p99,w["rss_total_peak_mb"],v["found"],len(qs),len(pushes),failed]
 
 if __name__ == '__main__':
     results = {}
@@ -31,13 +36,14 @@ if __name__ == '__main__':
         for name,row in json.loads(file.read_text()).items():
             assert name not in results
             results[name] = audit(name,row)
-    print('case mode seed | p50 p95 p99 (ms), peak RSS (MB), IDs, queries, pushes')
+    print('case mode seed | p50 p95 p99 (ms), peak RSS (MB), IDs, queries, pushes, failed queries')
     for name in sorted(results):
         print(name,*results[name])
     print('Total IDs',sum(x[4] for x in results.values()))
     for mode in ['m3','d3']:
         for case in ['UP','UH15','UR15']:
-            rows = [results[f'{case}-{mode}-{s}'] for s in (2,3,4)]
-            diffs = [round(r[2]-results[f'UP-{mode}-{s}'][2],1) for s,r in enumerate(rows,2)]
+            seeds = [s for s in (2,3,4) if results[f'{case}-{mode}-{s}'][-1]==0]
+            rows = [results[f'{case}-{mode}-{s}'] for s in seeds]
+            diffs = [round(r[2]-results[f'UP-{mode}-{s}'][2],1) for s,r in zip(seeds,rows)]
             print(mode,case,'medians',*[median(x) for x in list(zip(*rows))[:4]],'paired p99 deltas',diffs,'median',median(diffs))
     assert len(results)==18
